@@ -831,10 +831,8 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     const int cols = s.conv_cols();
     if (rows >= kConvRowsFrom) {   // a prompt chunk's rows: a block a vector of kConvRows rows, the same bits
         const dim3 grid((unsigned) (cols / kGdpK + 1), (unsigned) ((rows + kConvRows - 1) / kConvRows));
-        const auto go = [&](auto kernel) {
-            bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w, state, cols, out, in_copy, ab, ld_ab, a_log,
-                           dt_bias, s.heads, s.n, s.decay_lower_bound, rows);
-        };
+        const auto go = [&](auto kernel) { bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w, state, cols,
+            out, in_copy, ab, ld_ab, a_log, dt_bias, s.heads, s.n, s.decay_lower_bound, rows); };
         switch (s.conv) {
         case 2: go(gdp_conv_prep_rows_kernel<2>); break;
         case 3: go(gdp_conv_prep_rows_kernel<3>); break;
