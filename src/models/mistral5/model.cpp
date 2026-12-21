@@ -397,8 +397,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
     for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+        if (el.blob_bytes != expert_blob_bytes(g.expert_type, g.n_latent, g.n_ff_exp))
+            return fail("experts.layout: a blob is not an [up | down] expert of the geometry and type");
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -442,9 +442,11 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (%s) %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
-                      (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+                      (double) weight_bytes_ / (double) kGiB,
+                      g.expert_type == kTypeQ2_0 ? "Q2_0" : "MXFP4",
+                      (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");

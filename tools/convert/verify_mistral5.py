@@ -72,10 +72,11 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
     g = M.Geometry(ck.params)
     vision = any(n.startswith("v.") for n in meta["tensors"])
     plan = M.Plan(ck, g, vision)
-    experts = M.Experts(ck, g)
+    expert_format = meta.get("checkpoint", {}).get("experts_format", "mxfp4")
+    experts = M.Experts(ck, g, expert_format)
     if [i[0] for i in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
-    kv = M.model_kv(ck, g, meta["name"], vision)
+    kv = M.model_kv(ck, g, meta["name"], vision, expert_format)
 
     gpath, goff, _ = m.at("gguf")
     epath, eoff, _ = m.at("experts")

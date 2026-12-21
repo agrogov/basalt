@@ -41,16 +41,19 @@ struct PromptBuffers {
 struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
+    int32_t* groups = nullptr;   // [1]: the native grouped expert call's group count
+    void* exq = nullptr;         // Q2_0: q8_1 activations of the latent rows
+    void* ex_scr = nullptr;      // Q2_0: native_expert_grouped's scratch
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
 
 /// The routed experts of `rows` rows' choices ids [rows][n_used] (a negative id: a pair another card computes, left out)
-/// over the layer's blobs (device tables [n_expert] of the up and down matrices' addresses): the pairs sorted by expert,
-/// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
-/// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
-/// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
+/// over the layer's blobs (device tables [n_expert] of expert addresses): MXFP4 uses W4A8 products and Q2_0 uses
+/// native_expert_grouped on q8_1 latent activations. The pairs are sorted by expert and the result written to out [pair =
+/// row * n_used + slot][n_latent]. For MXFP4 xq_lat points to MXFP8 planes; for Q2_0 it points to q8_1 blocks. The
+/// buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st);

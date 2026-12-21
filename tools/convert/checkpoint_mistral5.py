@@ -1,10 +1,11 @@
-"""A mistral5 pack (Mistral 5 Nano: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent MXFP4 MoE,
-an MTP block and a Pixtral vision tower) straight from Mistral's consolidated release (`consolidated-*.safetensors`,
-`params.json`, `tekken.json`), for tools/convert/convert.py.
+"""A mistral5 pack (Mistral 5: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent MoE, an MTP block
+and a Pixtral vision tower) straight from Mistral's consolidated release (`consolidated-*.safetensors`, `params.json`,
+`tekken.json`), for tools/convert/convert.py.
 
   experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] packed
-                      bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales
-  experts.layout      one `layer 39 39 offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
+                      as ggml MXFP4 (type 39, bit-exact from the release) or Q2_0 (type 42, decoded from E2M1 and
+                      re-quantized in blocks of 64 values)
+  experts.layout      one `layer TYPE TYPE offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
   gguf                every other tensor under Basalt's mistral5 names:
                         - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
                           dense MLP, indexer q, MTP input projection): MXFP8 (type 46) with those scales, one rounding
@@ -44,8 +45,9 @@ sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
-MXFP4, MXFP8 = 39, 46
-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+MXFP4, MXFP8, Q2_0 = 39, 46, 42
+TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46, "Q2_0": 42}
+EXPERT_FORMATS = {"mxfp4": ("MXFP4", MXFP4), "q2_0": ("Q2_0", Q2_0)}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -402,14 +404,25 @@ def drain_on_convert_error(pool):
 def _job(args):
     kind = args[0]
     if kind == "experts":
+        expert_format, batch = args[1], args[2]
         out = []
-        for label, spec in args[1]:
+        for label, spec in batch:
             for (wp, woff), (sp, soff), rows, cols in spec:
                 codes = np.frombuffer(_pread(wp, woff, rows * cols // 2), np.uint8).reshape(rows, cols // 2)
                 scales = np.frombuffer(_pread(sp, soff, rows * cols // 32), np.uint8).reshape(rows, cols // 32)
                 if (scales == 255).any():
                     return f"{label}: an E8M0 scale is NaN (0xFF)"
-                out.append(mxfp4_rows(codes, scales).tobytes())
+                if expert_format == "mxfp4":
+                    out.append(mxfp4_rows(codes, scales).tobytes())
+                    continue
+                # Decode the release's E2M1 values and UE8M0 scales, then round once to Q2_0. A scale covers 32
+                # consecutive values, including both elements of each adjacent code pair.
+                values = np.empty((rows, cols), np.float32)
+                values[:, 0::2] = C.E2M1[codes & 15]
+                values[:, 1::2] = C.E2M1[codes >> 4]
+                values *= np.repeat(np.ldexp(np.ones_like(scales, np.float32), scales.astype(np.int32) - 127),
+                                    cols // scales.shape[1], axis=1)
+                out.append(S.q2_0(values).tobytes())
         return b"".join(out)
     if kind == "mx":
         _, (wp, woff, wdt, wshape, _), sc, r0, r1, cols = args
@@ -441,12 +454,20 @@ def _job(args):
 
 
 class Experts:
-    """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
+    """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2]."""
 
-    def __init__(self, ck: Checkpoint, g: Geometry):
+    def __init__(self, ck: Checkpoint, g: Geometry, expert_format: str = "mxfp4"):
         self.ck, self.g = ck, g
-        self.up_row = g.latent // 32 * 17
-        self.d_row = g.ff_exp // 32 * 17
+        if expert_format not in EXPERT_FORMATS:
+            raise S.ConvertError(f"unknown Mistral 5 expert format {expert_format!r}")
+        self.format = expert_format
+        self.type_name, self.type_id = EXPERT_FORMATS[expert_format]
+        if expert_format == "mxfp4":
+            self.up_row, self.d_row = g.latent // 32 * 17, g.ff_exp // 32 * 17
+        else:
+            if g.latent % 64 or g.ff_exp % 64:
+                raise S.ConvertError("Q2_0 Mistral 5 experts require latent and expert widths divisible by 64")
+            self.up_row, self.d_row = g.latent // 64 * 18, g.ff_exp // 64 * 18
         self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
         self.prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
         self.layers = []
@@ -463,7 +484,7 @@ class Experts:
     def layout_text(self) -> bytes:
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
                 f"blob [up | down], no gate)\n")
-        return (head + "".join(f"{l} {MXFP4} {MXFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
+        return (head + "".join(f"{l} {self.type_id} {self.type_id} {o} {b}\n" for l, o, b in self.layers)).encode()
 
     def jobs(self):
         g = self.g
@@ -477,7 +498,7 @@ class Experts:
                         sp, soff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale"]
                         spec.append(((wp, woff), (sp, soff), rows, cols))
                     batch.append((f"{p}expert {e}", spec))
-                yield ("experts", batch)
+                yield ("experts", self.format, batch)
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -555,7 +576,7 @@ def tokenizer_kv(ck: Checkpoint) -> dict:
     return kv
 
 
-def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
+def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool, expert_format: str = "mxfp4") -> dict:
     prm = ck.params
     A = ARCH + "."
     moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
@@ -595,7 +616,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
         A + "activation_clamp": C.f32(prm["squared_relu_tanh_clamp_scale"]),
         A + "nextn_predict_layers": int(g.mtp.get("n_layers", 0)) if g.mtp else 0,
         A + "nextn_depth": int(g.mtp.get("depth", 0)) if g.mtp else 0,
-        "general.file_type": MXFP4,
+        "general.file_type": EXPERT_FORMATS[expert_format][1],
         "general.quantization_version": 2,
     })
     if g.gdp_decay_lower_bound is not None:
@@ -631,10 +652,11 @@ def build(a, Job, fingerprint, die) -> None:
         g = Geometry(ck.params)
         vision = (not a.no_vision) and bool(ck.params.get("vision_encoder"))
         plan = Plan(ck, g, vision)
-        experts = Experts(ck, g)
-        default_name = "Mistral-5-Flash-422B MXFP4" if g.n_embd == 5632 else "Mistral-5-Nano-Preview MXFP4"
+        experts = Experts(ck, g, a.expert_format)
+        suffix = experts.type_name
+        default_name = f"Mistral-5-Flash-422B {suffix}" if g.n_embd == 5632 else f"Mistral-5-Nano-Preview {suffix}"
         name = a.name or default_name
-        kv = model_kv(ck, g, name, vision)
+        kv = model_kv(ck, g, name, vision, a.expert_format)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -691,7 +713,10 @@ def build(a, Job, fingerprint, die) -> None:
                     "dir": pathlib.Path(a.checkpoint).name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+                    "experts_format": a.expert_format,
+                    "experts": ("w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)"
+                                if a.expert_format == "mxfp4" else
+                                "w1 / w2 decoded from E2M1 and UE8M0, then rounded to ggml Q2_0 (type 42)"),
                     "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                 },

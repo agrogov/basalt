@@ -31,7 +31,7 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
 
 | Part | Format |
 | --- | --- |
-| Routed experts of the 28 MoE layers and the MTP block (512 a layer, top 10, hidden 3,072, expert width 4,096, latent 768) | MXFP4, the release's bits, packed unchanged |
+| Routed experts of the 28 MoE layers and the MTP block (512 a layer, top 10, hidden 3,072, expert width 4,096, latent 768) | MXFP4, the release's bits, packed unchanged; or lossy Q2_0 with `--expert-format q2_0` |
 | Sparse attention projections, indexer queries | MXFP8 under the release's own block-32 scales |
 | Shared experts, dense MLPs, MTP input projection | MXFP8 under the release's own block-32 scales |
 | DeltaProduct mixer projections | MXFP8, the smallest power-of-two scale per 32 values |
@@ -44,8 +44,10 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
 
 - `experts`, `experts.layout`: the routed experts of the 28 MoE layers and of the MTP block (last), 512 to a layer, one MXFP4
   (ggml type 39, 17 bytes per 32 values) blob per expert in `[up | down]` order (there is no gate matrix), packed bit for bit
-  from the release's E2M1 nibbles and UE8M0 block scales. `experts.layout` has one `layer gu_type d_type offset blob_bytes`
-  line per layer after a header line.
+  from the release's E2M1 nibbles and UE8M0 block scales. With `--expert-format q2_0`, the converter decodes those values
+  and rounds the experts to Q2_0 (type 42, an fp16 scale and 2-bit codes per 64 values) instead. This is Basalt's Q2_0
+  expert format, not GGUF's Q2_K K-quant. The other tensors keep the formats below. `experts.layout` has one
+  `layer gu_type d_type offset blob_bytes` line per layer after a header line.
 - `gguf`: every other tensor under Basalt's `mistral5` names, each in one form (`meta.tensors` gives type, shape, size and how
   it was made):
   - MXFP8 (type 46, four UE8M0 scales then 128 E4M3 codes per 128 values), rounded once from BF16: under the release's
@@ -74,3 +76,6 @@ two JSON files against `meta`, the tensor table against the converter's plan of 
 repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
 tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
 small synthetic release and shows that a flipped byte in any section kind is refused.
+
+The verifier repeats the expert format recorded in `meta.checkpoint.experts_format`, so a Q2_0 pack is re-quantized and
+checked byte for byte in the same way. `--verify` derives the format from the pack and does not accept `--expert-format`.

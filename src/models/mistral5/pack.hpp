@@ -12,6 +12,18 @@
 
 namespace basalt::models::mistral5 {
 
+inline constexpr int kTypeMxfp4 = 39;
+inline constexpr int kTypeQ2_0 = 42;
+
+inline constexpr uint64_t expert_row_bytes(int type, int cols) {
+    return type == kTypeMxfp4 ? (uint64_t) (cols / 32) * 17 :
+           type == kTypeQ2_0 ? (uint64_t) (cols / 64) * 18 : 0;
+}
+
+inline constexpr uint64_t expert_blob_bytes(int type, int latent, int ff) {
+    return (uint64_t) ff * expert_row_bytes(type, latent) + (uint64_t) latent * expert_row_bytes(type, ff);
+}
+
 /// A sublayer's mixer, by the pattern's letter: M a DeltaProduct, * a sparse attention, - a dense MLP.
 enum class Kind : int { Gdp, Sdsa, Mlp };
 
@@ -38,6 +50,7 @@ struct Geometry {
     float max_forget = 0.1f;
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
+    int expert_type = kTypeMxfp4;   ///< one GGML type for every routed expert in the pack
     float routed_scale = 1.f, clamp = 16.f;
     bool router_bias_logit = false;
     // MTP

@@ -829,25 +829,9 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     if (rows <= 0) return;
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
-    if (rows >= kConvRowsFrom) {   // a prompt chunk's rows: a block a vector of kConvRows rows, the same bits
-        const dim3 grid((unsigned) (cols / kGdpK + 1), (unsigned) ((rows + kConvRows - 1) / kConvRows));
-        const auto go = [&](auto kernel) { bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w, state, cols,
-            out, in_copy, ab, ld_ab, a_log, dt_bias, s.heads, s.n, s.decay_lower_bound, rows); };
-        switch (s.conv) {
-        case 2: go(gdp_conv_prep_rows_kernel<2>); break;
-        case 3: go(gdp_conv_prep_rows_kernel<3>); break;
-        case 4: go(gdp_conv_prep_rows_kernel<4>); break;
-        case 5: go(gdp_conv_prep_rows_kernel<5>); break;
-        case 6: go(gdp_conv_prep_rows_kernel<6>); break;
-        case 7: go(gdp_conv_prep_rows_kernel<7>); break;
-        case 8: go(gdp_conv_prep_rows_kernel<8>); break;
-        default: go(gdp_conv_prep_rows_kernel<9>); break;
-        }
-    } else {
-        bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                       (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
-                       s.heads, s.n, s.decay_lower_bound);
-    }
+    bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
+                   (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
+                   s.heads, s.n, s.decay_lower_bound);
     check("gdp_conv_prep");
 }
 
@@ -861,7 +845,8 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
                    proj, ld, state, history, cols, n, rows);
     const dim3 grid((unsigned) (cols / kGdpK + 1), tiles);
     const auto go = [&](auto kernel) {
-        bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab, a_log, dt_bias, s.heads, s.n, rows);
+        bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab, a_log, dt_bias, s.heads, s.n,
+                       s.decay_lower_bound, rows);
     };
     switch (s.conv) {
     case 2: go(gdp_conv_prep_rows_kernel<2>); break;

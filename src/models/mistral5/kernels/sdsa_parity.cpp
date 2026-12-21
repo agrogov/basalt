@@ -567,7 +567,7 @@ void test_attend_and_q8_parity(cudaStream_t st, int kHeads = 16) {
         if (fmt == KvFmt::Int8) {
             // Cross the score buffer boundary with a short tail. Each block must read its own query and choices.
             constexpr int limit = 1024, rows = limit + 1, width = kHeads * kSdsaHeadDim;
-            const int pass = sdsa_pass_rows(limit, st);
+            const int pass = sdsa_pass_rows(limit, kIdxH, st);
             expect(pass > 0 && pass <= limit, "sdsa_pass_rows: within the score buffer");
             std::vector<int32_t> sel((size_t) rows * kTop);
             for (int r = 0; r < rows; ++r)

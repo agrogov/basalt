@@ -11,8 +11,6 @@ namespace {
 using core::Json;
 using namespace basalt::model::pack_json;
 
-constexpr int kTypeMxfp4 = 39;
-
 }  // namespace
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
@@ -150,16 +148,18 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
     p.experts.assign((size_t) n_layers, ExpertLayer{});
     std::vector<bool> seen((size_t) n_layers, false);
+    int expert_type = -1;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] ||
+            (gu != kTypeMxfp4 && gu != kTypeQ2_0) || dt != gu || (expert_type >= 0 && gu != expert_type)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
+        expert_type = (int) gu;
         p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
         seen[(size_t) l] = true;
     }
@@ -168,6 +168,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = "experts.layout lists no experts for layer " + std::to_string(l);
             return false;
         }
+    g.expert_type = expert_type >= 0 ? expert_type : kTypeMxfp4;
     return true;
 }
 

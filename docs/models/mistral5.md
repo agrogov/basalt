@@ -28,11 +28,14 @@ python3 tools/convert/convert.py \
   --workers 16
 ```
 
+`--expert-format q2_0` re-encodes the routed experts from the release's MXFP4 values into lossy 64-value Q2_0 blocks. It
+keeps the projections and other tensors in the formats listed below and substantially reduces the pack size.
+
 `--no-vision` leaves the image encoder out. Nano is 55.15 GiB with vision; Flash 422B is about 224.5 GiB without vision
 (or about 228 GiB with vision).
 
-- Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
-  one blob of its up rows and its down rows (no gate).
+- Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact) by default, or
+  Q2_0 when `--expert-format q2_0` is selected; each expert is one blob of its up rows and its down rows (no gate).
 - Projections: where the release stores block-32 power-of-two scales (`qscale_weight` in F32 with BF16 weights, or U8
   E8M0 with native `F8_E4M3`), MXFP8 with those scales; plain BF16 projections (as in Flash 422B, GDP projections and
   the output head) are quantized to MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.
@@ -71,12 +74,14 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
-  streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  of up to 16,384 rows (320 rows for Q2_0 packs, because native q8_1 quantization takes at most 320 latent rows).
+  Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual streams, about
+  0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts once for
+  the pass while each chunk keeps its own residual streams and positions.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
-  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
-  int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
+  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values);
+  the experts are grouped by expert on the int8 tensor cores against their MXFP4 bytes in place (Q2_0 packs use the
+  native grouped kernels with q8_1 latent activations); the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
 - **Decode:** windows of up to 16 rows. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the

@@ -9,6 +9,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -27,7 +28,8 @@ namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
-constexpr int kTypeMxfp4 = 39;
+// Native q8_1 quantization packs at most 320 latent rows at a time. Wider Q2_0 prompt reads use more chunks.
+constexpr int kQ2Chunk = 320;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
@@ -42,6 +44,10 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
 }
+
+size_t q8_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 32) * 36; }
+
+int chunk_cap(const Geometry& g) { return g.expert_type == kTypeQ2_0 ? kQ2Chunk : PromptPath::kMaxChunk; }
 
 }  // namespace
 
@@ -152,13 +158,17 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     uint64_t sum = prompt_work_bytes(g, rows, context, false);
     sum += input_bytes(g, R, false);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
+    if (g.expert_type == kTypeQ2_0) {
+        bk::NativeExpertLayout L = bk::native_expert_layout(g.expert_type, g.expert_type, g.n_latent, g.n_ff_exp);
+        sum += 4 + q8_bytes(R, g.n_latent) + bk::native_expert_scratch_bytes(L, P);
+    }
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+    return buffer_bytes(g, context, g.expert_type == kTypeQ2_0 ? kQ2Chunk : kHomeChunk) + kMargin;
 }
 
 uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
@@ -205,6 +215,13 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    if (g.expert_type == kTypeQ2_0) {
+        const bk::NativeExpertLayout L =
+            bk::native_expert_layout(g.expert_type, g.expert_type, g.n_latent, g.n_ff_exp);
+        eb_.groups = (int32_t*) a(4);
+        eb_.exq = a(q8_bytes(R, g.n_latent));
+        eb_.ex_scr = a(bk::native_expert_scratch_bytes(L, P));
+    }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
@@ -213,6 +230,10 @@ cudaError_t PromptPath::alloc_all() {
         return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
+    if (ok && eb_.groups) {
+        const cudaError_t status = cudaMemcpy(eb_.groups, &g.n_expert, sizeof(int32_t), cudaMemcpyHostToDevice);
+        if (status != cudaSuccess) return status;
+    }
     return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
 }
 
@@ -241,7 +262,7 @@ void PromptPath::use(int s) {
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
-    if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
+    if (!began_) fit_ = chunk_cap(m_.geo());   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     if (began_ && rows_ >= want) return true;
     if (began_ && !end(st, err)) return false;
@@ -371,7 +392,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (pass_cap() > 1)
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    bk::NativeExpertLayout L = bk::native_expert_layout(g.expert_type, g.expert_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
@@ -689,6 +710,13 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      int64_t max_pairs, float* out, cudaStream_t st) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
+    if (g.expert_type == kTypeQ2_0) {
+        bk::NativeExpertLayout L = bk::native_expert_layout(g.expert_type, g.expert_type, LT, F);
+        bk::native_expert_gateless(L, g.clamp);
+        bk::native_expert_grouped(L, up_blobs, b.bounds, b.groups, b.dst, b.tok,
+                                  std::min(max_pairs, (int64_t) NE), max_pairs, xq_lat, b.ex_scr, out, st);
+        return;
+    }
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = up_blobs;
@@ -723,10 +751,17 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    const void* latent;
+    if (g.expert_type == kTypeQ2_0) {
+        bk::native_quantize_q8_1(lat, eb_.exq, LT, rows, st);
+        latent = eb_.exq;
+    } else {
+        mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+        latent = route_act_;
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), latent, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging

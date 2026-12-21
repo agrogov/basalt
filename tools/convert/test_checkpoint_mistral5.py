@@ -214,6 +214,38 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK", r.stdout)
 
+    def test_q2_0_experts(self):
+        out = pathlib.Path(self.td.name) / "q2.basalt"
+        r = convert(self.root, out, "--expert-format", "q2_0")
+        self.assertEqual(r.returncode, 0, r.stdout + "\n" + r.stderr)
+        mf = ModelFile(str(out))
+        meta = json.loads(mf.read("meta"))
+        g = M.Geometry(meta["params"])
+        blob = g.ff_exp * (g.latent // 64 * 18) + g.latent * (g.ff_exp // 64 * 18)
+        lines = [l for l in mf.read("experts.layout").decode().splitlines() if not l.startswith("#")]
+        self.assertEqual(lines, [f"{i} {M.Q2_0} {M.Q2_0} {i * 4 * blob} {blob}" for i in range(3)])
+        self.assertEqual(mf.section("experts")[1], 3 * 4 * blob)
+        self.assertEqual(meta["checkpoint"]["experts_format"], "q2_0")
+        self.assertEqual(meta["gguf_kv"]["general.file_type"], M.Q2_0)
+
+        ck = M.Checkpoint(self.root)
+        raw = mf.read("experts")
+        for layer, prefix in enumerate(["layers.1.", "layers.3.", "mtp_layers.0."]):
+            for e in (0, 3):
+                want = []
+                for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                    codes = np.frombuffer(ck.raw(f"{prefix}experts.{e}.{role}.weight"), np.uint8).reshape(rows, cols // 2)
+                    scales = np.frombuffer(ck.raw(f"{prefix}experts.{e}.{role}.weight_scale"), np.uint8).reshape(rows, cols // 32)
+                    values = np.empty((rows, cols), np.float32)
+                    values[:, 0::2] = M.C.E2M1[codes & 15]
+                    values[:, 1::2] = M.C.E2M1[codes >> 4]
+                    values *= np.repeat(np.ldexp(np.ones_like(scales, np.float32), scales.astype(np.int32) - 127), 32, axis=1)
+                    want.append(M.S.q2_0(values).tobytes())
+                at = (layer * 4 + e) * blob
+                self.assertEqual(raw[at:at + blob], b"".join(want), f"{prefix} expert {e}")
+        r = verify(out, self.root)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_verify_refuses_a_flipped_byte_in_each_section_kind(self):
         mf = ModelFile(str(self.out))
         for section, at in (("experts", 100), ("gguf", mf.section("gguf")[1] - 5), ("tokenizer/vocab.json", 10)):

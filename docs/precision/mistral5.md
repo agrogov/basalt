@@ -1,8 +1,8 @@
-# Mistral 5 Nano precision
+# Mistral 5 precision
 
 What the `mistral5` pack of Mistral 5 Nano Preview costs against the model as the vLLM reference runs it. The release is not
-BF16: its routed experts are MXFP4, the format they were trained in, and no BF16 copy of them exists, so the pack's experts are
-the release's own bits. The method is the [quality suite](quality-suite.md); the pack and its converter are in
+BF16: its routed experts are MXFP4, the format they were trained in, and no BF16 copy of them exists, so the default pack's
+experts are the release's own bits. The method is the [quality suite](quality-suite.md); the pack and its converter are in
 [model file](../model-file/mistral5.md), the model in its [guide](../models/mistral5.md).
 
 ## Where each stage rounds
@@ -19,6 +19,12 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
+
+`--expert-format q2_0` is an explicitly lossy alternative for reducing the routed experts' storage. It decodes the release's
+MXFP4 values and rounds them to Q2_0 blocks of 64 values (an fp16 scale and four 2-bit codes, each code selecting one of
+`-1`, `0`, `1` or `2` times the scale). Every expert is rounded again in this mode; the dense, attention and shared tensors
+listed below do not change. Q2_0 is Basalt's type-42 expert format, not a Q8_0 dense / Q2_K expert GGUF mix. The quality
+figures later in this file apply only to the bit-exact MXFP4 pack.
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in

@@ -17,7 +17,8 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
-    python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--expert-format q2_0] [--no-vision] \\
+        [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
 
@@ -664,6 +665,9 @@ def main():
                          "with --requant-dense-q6k, the BF16 projections; alone, a whole qwen35, inkling2, or ernie55 pack")
     ap.add_argument("--dense-q8-0", action="store_true",
                     help="with --sections-from and --checkpoint or --exl3: Q8_0 projections instead of Q6_K")
+    ap.add_argument("--expert-format", choices=("mxfp4", "q2_0"), default="mxfp4",
+                    help="with a mistral5 --checkpoint: routed experts as the release's MXFP4 (the default) or decoded "
+                         "from it and rounded to Q2_0")
     ap.add_argument("--stream-shards", action="store_true",
                     help="with a DeepSeek-V4.1 --checkpoint: shards arrive in file order and are deleted once used")
     ap.add_argument("--exl3", metavar="DIR",
@@ -782,7 +786,7 @@ def main():
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
-        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
+        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer) or a.expert_format != "mxfp4":
             ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
         try:
             if glimmer:
@@ -892,6 +896,8 @@ def main():
             import checkpoint_mistral5 as M5
             M5.build(a, Job, fingerprint, die)
             return
+        if a.expert_format != "mxfp4":
+            ap.error("--expert-format goes with a mistral5 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
